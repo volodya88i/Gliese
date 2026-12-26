@@ -2,8 +2,9 @@ import AppKit
 import Core
 import Observation
 
-/// Apps the user wants on the efficiency cores only. The list is kept between launches and applied while this app runs.
-/// Quitting gives every app its normal priority back.
+/// Apps the user wants on the efficiency cores while they are in the background. The one in front always has all cores:
+/// background priority delays its timers by up to a tenth of a second, which makes any window stutter. The list is kept
+/// between launches and applied while this app runs. Quitting gives every app its normal priority back.
 @MainActor
 @Observable
 final class EfficiencyModel {
@@ -16,6 +17,14 @@ final class EfficiencyModel {
     /// How much of a running app is on the efficiency cores.
     enum Placement {
         case confined, partly, refused
+        /// In front, so left alone.
+        case active
+    }
+
+    /// What was last done to an app, and to which of its processes.
+    private struct Applied {
+        var confined: Bool
+        var pids: Set<pid_t>
     }
 
     private(set) var apps: [App]
@@ -23,21 +32,24 @@ final class EfficiencyModel {
     private(set) var placements: [String: Placement] = [:]
 
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private var confined: [String: Set<pid_t>] = [:]
+    @ObservationIgnored private var applied: [String: Applied] = [:]
     @ObservationIgnored private var loop: Task<Void, Never>?
-    @ObservationIgnored private var launches: (any NSObjectProtocol)?
+    @ObservationIgnored private var observers: [any NSObjectProtocol] = []
     private static let key = "tweaks.efficiencyApps"
 
     @ObservationIgnored private let find: @Sendable (Set<String>) -> [String: Set<pid_t>]
     @ObservationIgnored private let move: (Bool, pid_t) -> Bool
+    @ObservationIgnored private let front: () -> pid_t?
 
     init(
         defaults: UserDefaults,
         find: @escaping @Sendable (Set<String>) -> [String: Set<pid_t>] = { EfficiencyCores.processes(of: $0) },
-        move: @escaping (Bool, pid_t) -> Bool = { EfficiencyCores.set($0, for: $1) }
+        move: @escaping (Bool, pid_t) -> Bool = { EfficiencyCores.set($0, for: $1) },
+        front: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     ) {
         self.find = find
         self.move = move
+        self.front = front
         self.defaults = defaults
         apps = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([App].self, from: $0) } ?? []
     }
@@ -63,22 +75,22 @@ final class EfficiencyModel {
         apps.removeAll { $0.path == app.path }
         save()
         release(find([app.path]).values.reduce(into: []) { $0.formUnion($1) })
-        confined[app.path] = nil
+        applied[app.path] = nil
         restart()
     }
 
     /// At launch, and after every change of the list. No list means no work at all.
     func restart() {
-        loop?.cancel()
-        loop = nil
-        if let launches { NSWorkspace.shared.notificationCenter.removeObserver(launches) }
-        launches = nil
+        stop()
         guard !apps.isEmpty else {
             if !placements.isEmpty { placements = [:] }
             return
         }
-        launches = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.apply() }
+        // Another app coming to the front frees that one and confines the one before it. An app can also start behind.
+        observers = [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification].map { name in
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.apply() }
+            }
         }
         // Apps start helper processes at any time, browsers one per tab, so the list of processes is looked at again.
         loop = Task { [weak self] in
@@ -89,29 +101,42 @@ final class EfficiencyModel {
         }
     }
 
+    private func stop() {
+        loop?.cancel()
+        loop = nil
+        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        observers = []
+    }
+
     private func apply() async {
         let bundles = Set(apps.map(\.path))
         let find = find
         let found = await Task.detached { find(bundles) }.value
-        // The list can have changed while the processes were being looked up.
-        var moved: [String: Set<pid_t>] = [:]
+        // Everything can have been given back meanwhile, and must stay that way.
+        guard loop != nil else { return }
+        // The list and the app in front can have changed while the processes were being looked up.
+        let front = front()
+        var next: [String: Applied] = [:]
         var now: [String: Placement] = [:]
         for (bundle, pids) in found where apps.contains(where: { $0.path == bundle }) {
-            var done = pids.intersection(confined[bundle] ?? [])
-            for pid in pids.subtracting(done) where move(true, pid) { done.insert(pid) }
-            moved[bundle] = done
-            now[bundle] = done.count == pids.count ? .confined : done.isEmpty ? .refused : .partly
+            // By process and not by bundle, so a window of a helper, such as a game its launcher started, counts too.
+            let confine = !pids.contains { $0 == front }
+            let before = applied[bundle].flatMap { $0.confined == confine ? $0.pids : nil } ?? []
+            var done = pids.intersection(before)
+            // Freeing covers every process found: one started by a confined process begins confined.
+            for pid in pids.subtracting(done) where move(confine, pid) { done.insert(pid) }
+            next[bundle] = Applied(confined: confine, pids: done)
+            now[bundle] = !confine ? .active : done.count == pids.count ? .confined : done.isEmpty ? .refused : .partly
         }
-        confined = moved
+        applied = next
         if now != placements { placements = now }
     }
 
     /// Looks the processes up again, so a process ID reused by something else is never touched.
     func releaseAll() {
-        loop?.cancel()
-        loop = nil
+        stop()
         release(find(Set(apps.map(\.path))).values.reduce(into: []) { $0.formUnion($1) })
-        confined = [:]
+        applied = [:]
         if !placements.isEmpty { placements = [:] }
     }
 

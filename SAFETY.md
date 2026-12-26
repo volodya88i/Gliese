@@ -188,8 +188,8 @@ settings of its choice, so every limit that matters for safety is in the helper.
   app does not work around this: the user pastes the command into Terminal, where macOS asks for permission. The command holds
   the whole script, so there is no file that another program could swap. A failed write, such as on a full disk, leaves the
   file as it was (`SudoTouchIDCommandTests`).
-- **Efficiency cores only** gives the user's own processes the system's background priority with `setpriority`. It is taken
-  back when an app leaves the list and when Gliese quits. After a crash of Gliese it stays until the app is
+- **Efficiency cores only** gives the user's own processes the system's background priority with `setpriority`, and only while
+  their app is in the background. It is taken back when the app comes to the front, when it leaves the list and when Gliese quits. After a crash of Gliese it stays until the app is
   restarted or taken off the list. Process IDs are looked up by path, or by the path of the app macOS holds responsible for them, right before each change, so a reused one is not touched.
 - **Dock gaps** change only the list of Dock tiles, and never write it if it could not be read.
 - Nothing here touches System Integrity Protection, Gatekeeper, FileVault or the firewall.

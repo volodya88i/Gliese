@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2 - 2026-12-26
+
+- **"Efficiency cores only" no longer makes the app you are using stutter.** It now works only on apps in the background. The
+  app in front has all cores, and moves to the efficiency cores when you switch to another one. The card on the Tweaks page
+  says how it works and what each app is doing.
+
 ## 0.4.1 - 2026-12-26
 
 - **New license: free, but not for sale.** You can use, change and share Gliese. A version you share must be free, with public

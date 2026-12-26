@@ -483,13 +483,14 @@ private struct KeepAwakeCard: View {
     }
 }
 
-/// A real limit on what an app can take: only the efficiency cores.
+/// A real limit on what an app in the background can take: only the efficiency cores.
 private struct EfficiencyCard: View {
     let model: EfficiencyModel
 
     private func description(_ placement: EfficiencyModel.Placement?) -> String {
         switch placement {
-        case .confined: String(localized: "On efficiency cores")
+        case .confined: String(localized: "In the background: on efficiency cores")
+        case .active: String(localized: "In use: all cores")
         case .partly: String(localized: "Some processes could not be moved")
         case .refused: String(localized: "Could not be moved")
         case nil: String(localized: "Not running")
@@ -505,10 +506,13 @@ private struct EfficiencyCard: View {
                         Text("Efficiency cores only")
                         StatusBadge(text: String(localized: "Experimental"), color: .purple)
                     }
-                    Text("Keeps chosen apps off the performance cores: much cooler and quieter, and several times slower. Good for long exports in the background, bad for calls, music and games.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Group {
+                        Text("Works only on apps in the background. The app you are using has all cores. When you switch to another one, it moves to the efficiency cores until you come back.")
+                        Text("In the background, a chosen app gets the low priority macOS uses for its own housekeeping: much cooler and quieter, but several times slower, and it can stutter if you still see its window. Good for long exports, bad for calls, music and video.")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 12)
                 Menu(String(localized: "Add App")) {

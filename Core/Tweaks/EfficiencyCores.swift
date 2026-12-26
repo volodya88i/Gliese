@@ -4,6 +4,10 @@ import Foundation
 /// Keeps an app's processes on the efficiency cores by giving them the background priority macOS uses for its own
 /// housekeeping. Measured on Mac16,8 with macOS 27.3: four busy processes took 41% of the P-cores, 1% with this on, and 41%
 /// again after it was taken off. Works only on the user's own processes, and needs no special rights.
+///
+/// It is more than a choice of cores: every thread drops to the lowest priority and timers fire 70 to 100 ms late (a 60 Hz
+/// timer in a window ran 10 times a second, measured on the same Mac), so it is no good for an app that is being used.
+/// `taskpolicy -t 0 -l 0` did not take the delay away, and lower priority or the utility clamp do not keep off the P-cores.
 public enum EfficiencyCores {
     /// Whether an executable lies inside the app's bundle.
     public static func belongs(_ executable: String, to bundle: String) -> Bool {

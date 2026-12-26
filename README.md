@@ -43,7 +43,7 @@ Up to version 0.3.4 it was called jMacosTweaker. The installer replaces the old 
   keep the Mac awake and change the energy mode. Your own settings stay as they are and count again when it ends.
 - **Tweaks:** 39 macOS settings, many of them hidden, for the Dock, Finder, windows, keyboard and screenshots, each with the
   Terminal command behind it and a way back to exactly what you had. Also Keep Awake, Energy Mode (needs helper), efficiency cores
-  only for chosen apps, Touch ID for sudo, and small repairs such as flushing the DNS cache.
+  only for chosen apps while they are in the background, Touch ID for sudo, and small repairs such as flushing the DNS cache.
 - **Appearance:** a native macOS look in light and dark, a darker choice with a near-black background,
   Liquid Glass on macOS 26 and later, and a graph color that follows the system accent color or one you choose.
 
