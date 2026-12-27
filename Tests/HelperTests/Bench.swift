@@ -53,3 +53,10 @@ func fans(_ first: FanPolicy, _ second: FanPolicy, sensor: ControlSensor = .cpuH
 
 /// Stays at the bottom until 90 °C, so what moves the fans below that is the macOS floor.
 let lazyCurve = FanCurve(points: [.init(temperature: 30, percent: 0), .init(temperature: 90, percent: 1), .init(temperature: 100, percent: 40)])
+
+extension ControlCore {
+    /// Past the time in which fans that were handed back are still watched. The record and the timer go only then.
+    func passReturnWatch(from now: TimeInterval) {
+        for second in 1...Int(Timing().returnWatch) + 1 { tick(now: now + TimeInterval(second)) }
+    }
+}

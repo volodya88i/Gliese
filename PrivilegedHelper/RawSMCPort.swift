@@ -10,7 +10,8 @@ final class RawSMCPort: SMCPort, @unchecked Sendable {
     private static let commandWriteBytes: UInt8 = 6
     private static let logger = Logger(subsystem: "com.jmacostweaker.helper", category: "writes")
 
-    /// On while unverified control is allowed, so an on-device test leaves a record of every write.
+    /// On while unverified control is allowed, so an on-device test leaves a record of every write. Without it, only the
+    /// speeds are left out: taking a fan over and handing it back are rare, and their order explains what went wrong.
     var logsWrites = false
 
     /// The keys that may be written. None until the fans of this Mac have been found.
@@ -57,7 +58,7 @@ final class RawSMCPort: SMCPort, @unchecked Sendable {
             connection, SMCKeyData.kernelSelector, &input, MemoryLayout<SMCKeyData>.stride, &output, &size
         )
         let accepted = status == KERN_SUCCESS && output.result == 0
-        if logsWrites {
+        if logsWrites || !key.description.hasSuffix("Tg") {
             let hex = bytes.map { String(format: "%02x", $0) }.joined()
             Self.logger.notice("write \(key.description, privacy: .public) \(hex, privacy: .public) accepted=\(accepted, privacy: .public)")
         }

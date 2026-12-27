@@ -177,6 +177,8 @@ final class FailSafeTests: XCTestCase {
         let next = makeCore(port: port, journal: journal)
         next.start()
         assertSystemControl(port)
+        next.passReturnWatch(from: 0)
+        assertSystemControl(port)
         XCTAssertNil(journal.data)
     }
 
@@ -343,6 +345,8 @@ final class FailSafeTests: XCTestCase {
         let core = controlled(port: port)
         core.clientDisconnected(now: 10)
         core.tick(now: 15)
+        assertSystemControl(port, mode: 3)
+        core.passReturnWatch(from: 15)
         assertSystemControl(port, mode: 3)
         XCTAssertFalse(core.needsTimer)
     }
@@ -534,6 +538,7 @@ final class FailSafeTests: XCTestCase {
         core.tick(now: 1)
         XCTAssertEqual(port.value(KeyWhitelist.unlock), 0)
         XCTAssertEqual(port.value(FanKeys.mode(0)), 3)
+        core.passReturnWatch(from: 1)
         XCTAssertNil(journal.data)
     }
 
@@ -588,6 +593,7 @@ final class FailSafeTests: XCTestCase {
         port.rejectKeys = []
         core.tick(now: 1)
         XCTAssertEqual(port.value(KeyWhitelist.unlock), 0)
+        core.passReturnWatch(from: 1)
         XCTAssertNil(journal.data)
         XCTAssertFalse(core.needsTimer)
     }
@@ -615,6 +621,8 @@ final class FailSafeTests: XCTestCase {
         let journal = MemoryStore()
         let core = controlled(port: port, journal: journal)
         core.restoreDefaults()
+        assertSystemControl(port)
+        core.passReturnWatch(from: 0)
         assertSystemControl(port)
         XCTAssertNil(journal.data)
         XCTAssertFalse(core.needsTimer)
@@ -857,6 +865,7 @@ final class LimitsAndReadbackTests: XCTestCase {
         port.rejectKeys = []
         core.tick(now: 1)
         XCTAssertEqual(port.value(FanKeys.mode(0)), 3)
+        core.passReturnWatch(from: 1)
         XCTAssertFalse(core.needsTimer)
     }
 
@@ -880,6 +889,7 @@ final class LimitsAndReadbackTests: XCTestCase {
         _ = core.applyFans(allFans(.maximum), now: 0)
         XCTAssertTrue(core.needsTimer)
         core.restoreDefaults()
+        core.passReturnWatch(from: 0)
         XCTAssertFalse(core.needsTimer)
     }
 }
@@ -1378,6 +1388,8 @@ final class UnlockLeftOpenTests: XCTestCase {
         _ = core.applyFans(allFans(.maximum), now: 0)
         _ = core.applyFans(allFans(.system), now: 1)
         run(core, port, seconds: 2...5)
+        XCTAssertEqual(port.value(KeyWhitelist.unlock), 0)
+        run(core, port, seconds: 6...20)
         XCTAssertEqual(port.value(KeyWhitelist.unlock), 0)
         XCTAssertFalse(core.needsTimer, "nothing left to undo")
     }

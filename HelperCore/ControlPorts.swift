@@ -137,10 +137,27 @@ public struct RestoreJournal: Codable, Equatable, Sendable {
     public var originalFanModes: [Int: Double] = [:]
     public var originalUnlock: Double?
     public var originalChargeValue: Double?
+    /// Fans that were just handed back and are still watched, because a hand-back that was confirmed did not always last.
+    public var returnedFans: Set<Int> = []
 
     public init() {}
 
-    public var isEmpty: Bool { originalFanModes.isEmpty && originalUnlock == nil && originalChargeValue == nil }
+    public var isEmpty: Bool {
+        originalFanModes.isEmpty && originalUnlock == nil && originalChargeValue == nil && returnedFans.isEmpty
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case originalFanModes, originalUnlock, originalChargeValue, returnedFans
+    }
+
+    /// Records written up to 0.4.2 have no returned fans, and must still be undone.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        originalFanModes = try container.decode([Int: Double].self, forKey: .originalFanModes)
+        originalUnlock = try container.decodeIfPresent(Double.self, forKey: .originalUnlock)
+        originalChargeValue = try container.decodeIfPresent(Double.self, forKey: .originalChargeValue)
+        returnedFans = try container.decodeIfPresent(Set<Int>.self, forKey: .returnedFans) ?? []
+    }
 }
 
 public protocol KeyValueStore: Sendable {

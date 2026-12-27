@@ -32,6 +32,8 @@ exception: the owner can turn the thermal supervisor (4) off. A hand-back to mac
 | Repeated write or read-back failure | Stop writing, return to system control, report. Tried again after 1, 5 and 15 minutes, then not any more |
 | Critical temperature | The supervisor raises fans up to the top of the owner's curve until the Mac has cooled down. At a 10 s average of 110 °C (M4 Max: 115 °C, battery: 55 °C) fans go back to macOS, unless one is at its maximum already: then the others join it |
 | Battery state unreadable | Enable charging |
+| A fan returns to manual mode after its hand-back was confirmed | Each fan is watched for 15 s after the hand-back and handed back again, up to 5 times. While macOS has the fans at the bottom of a curve, also later, at most once a minute |
+| A fan is in manual mode with nothing on record, `Ftst` is 0 and no known fan tool runs | Control is refused and the Fans page says so. Auto and Restore Defaults give it back |
 | Another tool writing fan or charge keys | Detected by label and process name, by a fan already in manual mode, and by unexpected read-back; control is refused or stops |
 | macOS update changes keys | Probe mismatch; feature becomes read-only with an explanation |
 | App rebuilt, hash no longer matches | Connection refused; UI shows the re-pin command |
@@ -216,6 +218,24 @@ downloaded or installed. The helper makes no network requests.
 | The helper ran at background priority | Late control ticks and missed heartbeats while the Mac is hot | `ProcessType` is `Interactive` |
 | The helper's own hold-up counted as the app going away | Control lost under load | One 10 s grace after a gap of more than 4 s between ticks, cleared by the next heartbeat. A hung app still loses control after 20 s, or at most 10 s after a hold-up. `BusyMacTests` |
 | The test-install flag counted for every macOS version | Unverified writes after a major update | The flag names its model and macOS major version. Installing drops empty flags from 0.3.1 and earlier |
+
+## Review of 2026-12-27
+
+Owner report from 2026-12-26 on Mac16,8 with 0.4.2: "Another program holds fan 1 in manual mode", and no other tool was there.
+The keys read `F0Md` 1, `F1Md` 0, `Ftst` 0, with fan 1 at 2377 rpm, the start of the owner's curve. The restore record was gone.
+
+| Finding | Risk | Change |
+| --- | --- | --- |
+| One read-back right after the hand-back ended it and removed the record. The fan showed manual mode again, and nothing remembered whose it was | Invariants 3 and 5: a fan at a fixed low speed with no live controller, however hot the Mac gets, until a restart | The record keeps a fan for 15 s after its hand-back, through a helper restart too. Sleep and exit wait up to 2 s to see that it lasts. `HandBackTests` |
+| Such a fan counted as another program's, so Auto and Restore Defaults did nothing | The owner could not free it without a restart | With the unlock off and no known tool running it counts as left behind, and both give it back |
+
+Not known: why the fan went back to manual mode. Mode and unlock writes are now always logged, so a repeat would show it. Also
+not seen on hardware yet: whether the firmware accepts mode 0 for such a fan while `Ftst` is 0. If it refuses, the helper opens
+the unlock, hands back and closes it, as in a normal hand-back.
+
+Seen on 2026-12-27, before 0.4.3 was installed: at 00:09 the fan was still manual, from 02:02 the Mac slept several times, and at
+04:52 both fans read mode 3 and stood still. The 0.4.3 helper had written nothing. Sleep probably freed the fan; the exact moment
+was not recorded. So the change has not met a real stuck fan yet.
 
 ## Known weaknesses
 

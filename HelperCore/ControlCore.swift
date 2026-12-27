@@ -69,6 +69,13 @@ public final class ControlCore: @unchecked Sendable {
         public var releaseFailuresBeforeMaximum = 10
         /// How long sleep or exit may be held up for a hand-back that is not confirmed yet. Nobody can finish it later.
         public var finalHandBack: TimeInterval = 8
+        /// How long a fan is watched after it was handed back. On Mac16,8 one showed manual mode again after its hand-back
+        /// had been confirmed (owner report, 2026-12-26).
+        public var returnWatch: TimeInterval = 15
+        /// The same before sleep and exit, unless the firmware shows sooner that it has the fan. It takes about 2 s.
+        public var finalReturnWatch: TimeInterval = 2
+        /// How often a fan that keeps turning up in manual mode is handed back while macOS has the fans. Never a write loop.
+        public var leftFanPause: TimeInterval = 60
         /// A request this long after the sleep message means the message about waking was lost. The clock stands still during
         /// sleep, and a Mac takes at most 30 s to fall asleep.
         public var missedWakeAfter: TimeInterval = 60
@@ -144,6 +151,10 @@ public final class ControlCore: @unchecked Sendable {
     /// The same for manual mode, which some Macs accept at once and show seconds later.
     private var modePendingSince: [Int: TimeInterval] = [:]
     private var releaseFailures = 0
+    /// Since when each returned fan has been left to macOS, and how often it had to be handed back again.
+    private var returnedAt: [Int: TimeInterval] = [:]
+    private var repeatedReturns: [Int: Int] = [:]
+    private var leftFansGivenBackAt = -TimeInterval.infinity
 
     // Trouble.
     private var fanFaulted = false
@@ -241,9 +252,41 @@ public final class ControlCore: @unchecked Sendable {
         keys.modes[fan].flatMap { port.read($0) }
     }
 
-    /// Fans in manual mode that this helper did not put there. Another program holds them.
+    /// Fans in manual mode that this helper has no record of.
+    private var unrecordedFans: [Int] {
+        inputs.fanLimits.keys.sorted().filter {
+            journal.originalFanModes[$0] == nil && !journal.returnedFans.contains($0) && mode($0) == FanModeValue.manual
+        }
+    }
+
+    /// Those that nobody seems to hold: the unlock, which a program in control keeps on, is off, and no known tool runs. Left
+    /// by a hand-back that did not last, or by a program that is gone. Such a fan keeps its last speed however hot it gets.
+    private var leftFans: [Int] {
+        guard fanCapability.isAvailable, keys.hasUnlock else { return [] }
+        let fans = unrecordedFans
+        guard !fans.isEmpty, port.read(KeyWhitelist.unlock) == 0, blockingTool(.fans) == nil else { return [] }
+        return fans
+    }
+
+    /// Those that another program may hold. A Mac that was seen to refuse manual mode without the unlock leaves no doubt
+    /// about a fan that was left. On others a program could hold it that way, so only the owner's word frees it.
     private var foreignFans: [Int] {
-        inputs.fanLimits.keys.sorted().filter { journal.originalFanModes[$0] == nil && mode($0) == FanModeValue.manual }
+        let fans = unrecordedFans
+        guard needsUnlock, !fans.isEmpty else { return fans }
+        let left = leftFans
+        return fans.filter { !left.contains($0) }
+    }
+
+    /// Why a fan cannot be taken over, or nil.
+    private var takeoverRefusal: RequestError? {
+        foreignFans.first.map { leftFans.contains($0) ? .leftInManualMode($0) : .heldByAnotherProgram($0) }
+    }
+
+    private var fanNotice: String? {
+        guard fanCapability.isAvailable, let fan = unrecordedFans.first else { return nil }
+        return leftFans.contains(fan)
+            ? "Fan \(fan + 1) was left in manual mode. Choose Auto to give it back to macOS."
+            : "Another program holds fan \(fan + 1) in manual mode."
     }
 
     // MARK: Events
@@ -277,7 +320,7 @@ public final class ControlCore: @unchecked Sendable {
         }
         if Self.isActive(validated) {
             if let tool = blockingTool(.fans) { return .failure(.blocked(tool.name)) }
-            if let fan = foreignFans.first { return .failure(.heldByAnotherProgram(fan)) }
+            if let refusal = takeoverRefusal { return .failure(refusal) }
         }
         clockNow = now
         if asleep, now - asleepSince > timing.missedWakeAfter { wake(now: now) }
@@ -298,6 +341,8 @@ public final class ControlCore: @unchecked Sendable {
             faultMessage = nil
             beginControl(now: now)
         }
+        // Auto means that macOS has the fans, also one that was left behind.
+        if !fanRequestIsActive { giveBackLeftFans() }
         tick(now: now)
         return .success(())
     }
@@ -328,6 +373,7 @@ public final class ControlCore: @unchecked Sendable {
         chargeFaulted = false
         lastError = nil
         restoreFromJournal()
+        giveBackLeftFans()
         relockIfLeftOpen()
     }
 
@@ -379,7 +425,7 @@ public final class ControlCore: @unchecked Sendable {
             lastError: lastError,
             appWentSilent: appWentSilent,
             autoUntil: fanRequestIsActive ? autoUntil : nil,
-            notice: fanCapability.isAvailable ? foreignFans.first.map { "Another program holds fan \($0 + 1) in manual mode." } : nil
+            notice: fanNotice
         )
     }
 
@@ -453,6 +499,7 @@ public final class ControlCore: @unchecked Sendable {
     }
 
     private func tickFans(now: TimeInterval) {
+        watchReturnedFans()
         guard fanCapability.isAvailable, let request = fanRequest, Self.isActive(request) else {
             // Also what is left from a run when control was allowed.
             releaseAllFans()
@@ -537,6 +584,7 @@ public final class ControlCore: @unchecked Sendable {
         if let control { decideAuto(request, control: control, boosting: boosting, now: now) }
         if autoUntil != nil {
             // Every tick until nothing is left to undo, like any other hand-back.
+            if needsUnlock, now - leftFansGivenBackAt >= timing.leftFanPause { giveBackLeftFans() }
             releaseAllFans()
             ramps = [:]
             curveGoals = [:]
@@ -630,7 +678,9 @@ public final class ControlCore: @unchecked Sendable {
     /// leave the fan in manual mode for good.
     private func handBackSingleFans(_ request: FanRequest) {
         guard !usesUnlock else { return }
-        let leaving = manualFans.filter { (request.policies[$0] ?? .system) == .system }
+        // Also one that is not held any more but went back to manual mode after its hand-back.
+        let recorded = journal.originalFanModes.keys.filter { mode($0) == FanModeValue.manual }
+        let leaving = manualFans.union(recorded).filter { (request.policies[$0] ?? .system) == .system }
         guard !leaving.isEmpty else { return }
         for fan in leaving { returnToSystem(fan: fan) }
         persistJournal()
@@ -783,8 +833,8 @@ public final class ControlCore: @unchecked Sendable {
             return false
         }
         // Another tool can have taken a fan while macOS was supposed to have them.
-        if let other = foreignFans.first {
-            fault(RequestError.heldByAnotherProgram(other).message)
+        if let refusal = takeoverRefusal {
+            fault(refusal.message)
             return false
         }
         var updated = journal
@@ -796,12 +846,17 @@ public final class ControlCore: @unchecked Sendable {
         for other in inputs.fanLimits.keys where updated.originalFanModes[other] == nil {
             if let value = mode(other) { updated.originalFanModes[other] = value }
         }
+        updated.returnedFans.subtract(updated.originalFanModes.keys)
         // The record reaches disk before the first write, so a crash right after it can still be undone.
         guard updated == journal || journalStore.save(updated) else {
             fault("Could not save the restore record, so fan control stopped.")
             return false
         }
         journal = updated
+        for fan in updated.originalFanModes.keys {
+            returnedAt[fan] = nil
+            repeatedReturns[fan] = nil
+        }
         if keys.hasUnlock, port.read(KeyWhitelist.unlock) != 1 {
             // Some Macs take manual mode without the unlock they have, which saves seconds. Mac16,8 refuses it at rest. Just
             // after a hand-back the mode is about to change by itself, so an answer then would mean nothing.
@@ -893,18 +948,87 @@ public final class ControlCore: @unchecked Sendable {
         if let mode = mode(fan), mode != FanModeValue.manual {
             // A fan that is not in manual mode has nothing to hand back, and the hardware refuses the write anyway.
             guard let since = modePendingSince[fan], clockNow - since < timing.unlockSettle else {
-                forget(fan: fan)
+                letGo(fan: fan)
                 return
             }
             _ = writer.accepted(.fanMode(fan: fan, value: FanModeValue.system))
             return
         }
         if case .success = writer.perform(.fanMode(fan: fan, value: FanModeValue.system)) {
-            forget(fan: fan)
-        } else if releaseFailures >= timing.releaseFailuresBeforeMaximum / 2 {
+            letGo(fan: fan)
+            return
+        }
+        if releaseFailures >= timing.releaseFailuresBeforeMaximum / 2 {
             // Brief refusals are normal while hardware changes state, so only a lasting one is reported.
             lastError = "Fan \(fan + 1) did not confirm its return to system control. Retrying."
         }
+        // A fan that was left in manual mode behind a closed lock may only listen with the lock open, as in a normal hand-back.
+        // `finishFanRelease` closes it again, and the record says so before it is opened.
+        if keys.hasUnlock, port.read(KeyWhitelist.unlock) == 0 {
+            var updated = journal
+            updated.originalUnlock = 0
+            guard updated == journal || journalStore.save(updated) else { return }
+            journal = updated
+            unlockPendingSince = clockNow
+            usesUnlock = true
+            _ = writer.attempt(.unlockFans(true))
+        }
+    }
+
+    /// Handed back and confirmed, which is not the end of it: `watchReturnedFans` makes sure that it lasts.
+    private func letGo(fan: Int) {
+        forget(fan: fan)
+        journal.returnedFans.insert(fan)
+        returnedAt[fan] = clockNow
+    }
+
+    /// A fan can show manual mode again after its hand-back was confirmed, and would then keep a low speed with nothing
+    /// watching it. So the record stays for a while, and the hand-back is repeated.
+    private func watchReturnedFans() {
+        guard !journal.returnedFans.isEmpty else { return }
+        let before = journal
+        for fan in journal.returnedFans.sorted() {
+            let since = returnedAt[fan] ?? clockNow
+            returnedAt[fan] = since
+            guard mode(fan) == FanModeValue.manual else {
+                if clockNow - since >= timing.returnWatch { stopWatching(fan: fan) }
+                continue
+            }
+            // Someone else opened the lock, or keeps taking the fan. Then it is theirs.
+            let isTaken = keys.hasUnlock && journal.originalUnlock == nil && port.read(KeyWhitelist.unlock) == 1
+            let repeats = repeatedReturns[fan, default: 0] + 1
+            guard !isTaken, repeats <= timing.maxReasserts else {
+                stopWatching(fan: fan)
+                continue
+            }
+            repeatedReturns[fan] = repeats
+            if case .success = writer.perform(.fanMode(fan: fan, value: FanModeValue.system)) {
+                returnedAt[fan] = clockNow
+            } else {
+                // Refused, so it is a fan to hand back like any other, with everything that belongs to it.
+                journal.returnedFans.remove(fan)
+                journal.originalFanModes[fan] = FanModeValue.system
+            }
+        }
+        if journal != before { persistJournal() }
+    }
+
+    private func stopWatching(fan: Int) {
+        journal.returnedFans.remove(fan)
+        returnedAt[fan] = nil
+        repeatedReturns[fan] = nil
+    }
+
+    /// Hands back fans that were left in manual mode with nothing on record, by this helper up to 0.4.2 or by another program.
+    private func giveBackLeftFans() {
+        let left = leftFans
+        guard !left.isEmpty else { return }
+        var updated = journal
+        for fan in left { updated.originalFanModes[fan] = FanModeValue.system }
+        guard journalStore.save(updated) else { return }
+        journal = updated
+        leftFansGivenBackAt = clockNow
+        releaseAllFans()
     }
 
     private func forget(fan: Int, keepsRecord: Bool = false) {
@@ -950,18 +1074,29 @@ public final class ControlCore: @unchecked Sendable {
     private func finishHandBack() {
         let step = 0.5
         var waited = 0.0
-        while !journal.originalFanModes.isEmpty || journal.originalUnlock != nil, waited < timing.finalHandBack {
+        while !journal.originalFanModes.isEmpty || journal.originalUnlock != nil || isReturnFresh, waited < timing.finalHandBack {
             pause(step)
             waited += step
             clockNow += step
+            watchReturnedFans()
             releaseAllFans()
         }
         // A late write shows within seconds. Nothing did in all this time, so there is nothing left to watch for, and the record
         // goes, unless the hardware still says that a fan or the unlock is on.
-        guard waited >= timing.finalHandBack else { return }
-        unlockPendingSince = nil
-        modePendingSince = [:]
-        releaseAllFans()
+        if waited >= timing.finalHandBack {
+            unlockPendingSince = nil
+            modePendingSince = [:]
+            releaseAllFans()
+        }
+        for fan in journal.returnedFans where mode(fan) != FanModeValue.manual { stopWatching(fan: fan) }
+        persistJournal()
+    }
+
+    /// Too early to tell whether a hand-back lasts. Once the firmware shows its own mode, it has the fan.
+    private var isReturnFresh: Bool {
+        journal.returnedFans.contains {
+            mode($0) != FanModeValue.firmware && clockNow - (returnedAt[$0] ?? clockNow) < timing.finalReturnWatch
+        }
     }
 
     private func sendStuckFansToMaximum() {
@@ -1111,6 +1246,7 @@ public final class ControlCore: @unchecked Sendable {
         case storageFailed
         case blocked(String)
         case heldByAnotherProgram(Int)
+        case leftInManualMode(Int)
 
         /// A sentence the app can show as written.
         public var message: String {
@@ -1123,6 +1259,8 @@ public final class ControlCore: @unchecked Sendable {
             case let .blocked(tool): "The background helper of \(tool) is running. Stop it before using this control."
             case let .heldByAnotherProgram(fan):
                 "Another program holds fan \(fan + 1) in manual mode. Quit it or restart the Mac, then try again."
+            case let .leftInManualMode(fan):
+                "Fan \(fan + 1) was left in manual mode. Choose Auto to give it back to macOS, then try again."
             }
         }
     }

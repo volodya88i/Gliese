@@ -17,6 +17,8 @@ final class MockPort: SMCPort, @unchecked Sendable {
     var observedFirmware = true
     /// As seen on Mac16,8: manual mode is refused while the fans are locked and rest at mode 3. Off is a Mac that takes it.
     var refusesManualWhileLocked = true
+    /// Unknown on real hardware: whether a fan left in manual mode can be handed back while the fans are locked.
+    var refusesHandBackWhileLocked = false
     /// As seen on Mac16,8: for this many `firmwareTick` calls after unlocking, `Ftst` reads old and mode writes are refused.
     var unlockDelayTicks = 0
     private var unlockDelayLeft = 0
@@ -97,6 +99,9 @@ final class MockPort: SMCPort, @unchecked Sendable {
             }
             if key.description.hasSuffix("Md"), unlockDelayLeft > 0 { return false }
             if refusesManualWhileLocked, key.description.hasSuffix("Md"), value == 1, values[key] == 3, values[KeyWhitelist.unlock] == 0 {
+                return false
+            }
+            if refusesHandBackWhileLocked, key.description.hasSuffix("Md"), value == 0, values[key] == 1, values[KeyWhitelist.unlock] == 0 {
                 return false
             }
             if key == KeyWhitelist.unlock, value == 1, unlockDelayTicks > 0, values[key] != 1 {

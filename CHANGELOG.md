@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.3 - 2026-12-27
+
+- **A fan no longer stays at a fixed speed after Gliese gave it back to macOS.** On one Mac a fan went back to manual mode just
+  after the hand-back. It then kept turning at about 2400 rpm, however warm the Mac got, and Gliese took it for another
+  program's. The helper now watches each fan for 15 seconds after giving it back, and gives it back again if needed.
+- **Auto and Restore Defaults free a fan that was left like this,** also by an older version or another tool that is gone.
+  Before, neither did anything for such a fan. A fan tool that is running keeps its fans.
+- The message on the Fans page says which of the two it is: a fan that was left in manual mode, or one that another program holds.
+- The helper notes in the system log when it takes a fan over or gives it back, to make such a problem easier to find.
+
 ## 0.4.2 - 2026-12-26
 
 - **"Efficiency cores only" no longer makes the app you are using stutter.** It now works only on apps in the background. The

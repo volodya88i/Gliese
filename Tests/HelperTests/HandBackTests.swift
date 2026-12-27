@@ -73,6 +73,8 @@ final class HandBackTests: XCTestCase {
 
     func testAFanHeldByAnotherProgramIsLeftAlone() {
         let port = MockPort()
+        port.externallySet(KeyWhitelist.unlock, 1)
+        port.externallySet(FanKeys.mode(0), 0)
         port.externallySet(FanKeys.mode(1), 1)
         port.externallySet(FanKeys.target(1), 5000)
         let bench = Bench(port: port)
@@ -81,6 +83,8 @@ final class HandBackTests: XCTestCase {
         bench.run(5)
         XCTAssertTrue(port.writes.isEmpty)
         XCTAssertNil(bench.apply(allFans(.system)), "Auto asks for nothing, so it is never refused")
+        XCTAssertTrue(port.writes.isEmpty, "and takes nothing from a program in control")
+        port.externallySet(KeyWhitelist.unlock, 0)
         port.externallySet(FanKeys.mode(1), 3)
         XCTAssertNil(bench.status.notice)
         XCTAssertNil(bench.apply(allFans(.maximum)))
@@ -188,7 +192,223 @@ final class HandBackTests: XCTestCase {
         XCTAssertEqual(bench.mode(0), 1, "and the request goes on")
     }
 
+    // MARK: A hand-back that does not last
+
+    private let restingCurve = FanCurve(points: [.init(temperature: 50, percent: 0), .init(temperature: 60, percent: 10), .init(temperature: 100, percent: 59)])
+
+    /// Runs a curve, cools the Mac down until macOS has the fans, and stops there.
+    private func rested(_ port: MockPort = MockPort()) -> Bench {
+        let bench = Bench(port: port)
+        bench.apply(allFans(.curve(restingCurve)))
+        bench.run(20, cpu: 56)
+        XCTAssertEqual(bench.mode(0), 1)
+        for _ in 0..<120 where bench.status.autoUntil == nil { bench.run(1, cpu: 44) }
+        XCTAssertNotNil(bench.status.autoUntil)
+        XCTAssertNotEqual(bench.mode(0), 1)
+        return bench
+    }
+
+    /// Owner report, 2026-12-26, Mac16,8: at the bottom of the curve the hand-back was confirmed, fan 1 went back to manual
+    /// mode at 2377 rpm, and the helper took it for another program's.
+    func testAHandBackThatDoesNotLastIsRepeated() {
+        let bench = rested()
+        bench.run(1)
+        bench.port.externallySet(FanKeys.mode(0), 1)
+        XCTAssertNil(bench.status.notice, "it is known whose fan this is")
+        bench.run(1)
+        XCTAssertNotEqual(bench.mode(0), 1)
+        bench.run(20)
+        XCTAssertNil(bench.journal.data, "watched for a while, then forgotten")
+        bench.run(20, cpu: 58)
+        XCTAssertEqual(bench.mode(0), 1, "the curve takes over again")
+        XCTAssertNil(bench.core.lastError)
+        XCTAssertNil(bench.status.notice)
+    }
+
+    /// Taken back by the firmware, asked for again and released, all before the hardware shows any of it.
+    func testAFanThatReadsReleasedButTurnsManualIsHandedBack() {
+        let bench = Bench()
+        bench.apply(allFans(.constant(percent: 30)))
+        bench.run(3)
+        bench.port.externallySet(FanKeys.mode(0), 0)
+        bench.apply(allFans(.system))
+        XCTAssertTrue(bench.core.needsTimer, "still watching")
+        bench.port.externallySet(FanKeys.mode(0), 1)
+        bench.run(2)
+        XCTAssertNotEqual(bench.mode(0), 1)
+        bench.run(20)
+        XCTAssertFalse(bench.core.needsTimer)
+        XCTAssertNil(bench.journal.data)
+    }
+
+    func testAFanThatRefusesBehindTheLockIsHandedBackWithTheLockOpen() {
+        let port = MockPort()
+        port.refusesHandBackWhileLocked = true
+        port.unlockDelayTicks = 3
+        let bench = rested(port)
+        bench.run(1)
+        port.externallySet(FanKeys.mode(0), 1)
+        bench.run(12)
+        XCTAssertNotEqual(bench.mode(0), 1)
+        bench.run(20)
+        XCTAssertTrue(bench.isLocked)
+        XCTAssertNil(bench.journal.data)
+        XCTAssertNil(bench.core.lastError)
+        XCTAssertNotEqual(bench.target(0), Bench.maximum, "long before the last resort")
+    }
+
+    /// Long after the watch, while macOS has the fans at the bottom of the curve.
+    func testAFanThatTurnsManualMuchLaterIsHandedBackToo() {
+        let bench = rested()
+        bench.run(60)
+        XCTAssertNil(bench.journal.data)
+        bench.port.externallySet(FanKeys.mode(0), 1)
+        bench.run(2)
+        XCTAssertNotEqual(bench.mode(0), 1)
+        XCTAssertNil(bench.status.notice)
+    }
+
+    func testAFanThatNeverStaysHandedBackIsNoWriteLoop() {
+        let bench = rested()
+        bench.run(20)
+        bench.port.clearWrites()
+        bench.run(600) { bench.port.externallySet(FanKeys.mode(0), 1) }
+        XCTAssertGreaterThan(bench.port.writes.count, 10, "it does not give up either")
+        XCTAssertLessThan(bench.port.writes.count, 100)
+        bench.run(60)
+        XCTAssertNotEqual(bench.mode(0), 1)
+    }
+
+    func testAProgramThatTakesAReturnedFanKeepsIt() {
+        let bench = Bench()
+        bench.apply(allFans(.constant(percent: 30)))
+        bench.run(3)
+        bench.apply(allFans(.system))
+        bench.run(3)
+        bench.port.externallySet(KeyWhitelist.unlock, 1)
+        bench.port.externallySet(FanKeys.mode(0), 1)
+        bench.port.externallySet(FanKeys.mode(1), 0)
+        bench.port.clearWrites()
+        bench.run(30)
+        XCTAssertTrue(bench.port.writes.isEmpty)
+        XCTAssertEqual(bench.status.notice, "Another program holds fan 1 in manual mode.")
+        XCTAssertFalse(bench.core.needsTimer)
+    }
+
+    /// Without an unlock there is no telling whose it is, so a few tries have to do.
+    func testAFanThatIsTakenAgainAndAgainIsLeftAlone() {
+        let port = MockPort(mode: 0, withUnlock: false)
+        port.refusesManualWhileLocked = false
+        let bench = Bench(port: port)
+        bench.apply(allFans(.constant(percent: 30)))
+        bench.run(3)
+        bench.apply(allFans(.system))
+        port.clearWrites()
+        bench.run(60) { port.externallySet(FanKeys.mode(0), 1) }
+        XCTAssertEqual(port.writes.count, ControlCore.Timing().maxReasserts)
+        XCTAssertFalse(bench.core.needsTimer)
+        XCTAssertEqual(bench.status.notice, "Another program holds fan 1 in manual mode.")
+    }
+
+    func testTheWatchGoesOnAfterARestartOfTheHelper() {
+        let bench = Bench()
+        bench.apply(allFans(.constant(percent: 30)))
+        bench.run(3)
+        bench.apply(allFans(.system))
+        bench.run(2)
+        XCTAssertEqual(bench.journal.load(RestoreJournal.self)?.returnedFans, [0, 1])
+        let next = makeCore(port: bench.port, journal: bench.journal)
+        next.start(now: 0)
+        bench.port.externallySet(FanKeys.mode(0), 1)
+        XCTAssertTrue(next.needsTimer)
+        next.tick(now: 1)
+        XCTAssertNotEqual(bench.mode(0), 1)
+        for second in 2...20 { next.tick(now: TimeInterval(second)) }
+        XCTAssertFalse(next.needsTimer)
+        XCTAssertNil(bench.journal.data)
+    }
+
+    func testARecordOfAnOlderVersionIsStillUndone() throws {
+        let port = MockPort()
+        port.externallySet(KeyWhitelist.unlock, 1)
+        port.externallySet(FanKeys.mode(0), 1)
+        port.externallySet(FanKeys.mode(1), 1)
+        let journal = MemoryStore()
+        struct Old: Codable { var originalFanModes: [Int: Double]; var originalUnlock: Double? }
+        XCTAssertTrue(journal.save(Old(originalFanModes: [0: 3, 1: 3], originalUnlock: 0)))
+        makeCore(port: port, journal: journal).start(now: 0)
+        XCTAssertEqual(port.value(FanKeys.mode(0)), 3)
+        XCTAssertEqual(port.value(FanKeys.mode(1)), 3)
+        XCTAssertEqual(port.value(KeyWhitelist.unlock), 0)
+    }
+
+    // MARK: A fan with nothing on record
+
+    /// What 0.4.2 and earlier left behind. Nothing says for sure whose it is, so it waits for the owner.
+    private func left() -> Bench {
+        let port = MockPort()
+        port.externallySet(FanKeys.mode(0), 1)
+        port.externallySet(FanKeys.target(0), 2377)
+        return Bench(port: port)
+    }
+
+    func testAutoGivesBackAFanThatWasLeft() {
+        let bench = left()
+        XCTAssertEqual(bench.status.notice, "Fan 1 was left in manual mode. Choose Auto to give it back to macOS.")
+        XCTAssertEqual(bench.apply(allFans(.curve(restingCurve))), .leftInManualMode(0))
+        bench.run(5)
+        XCTAssertTrue(bench.port.writes.isEmpty, "not without being asked")
+        XCTAssertNil(bench.apply(allFans(.system)))
+        XCTAssertNotEqual(bench.mode(0), 1)
+        XCTAssertNil(bench.status.notice)
+        XCTAssertNil(bench.apply(allFans(.curve(restingCurve))))
+        bench.run(20, cpu: 58)
+        XCTAssertEqual(bench.mode(0), 1)
+        XCTAssertNil(bench.core.lastError)
+    }
+
+    func testRestoringDefaultsGivesBackAFanThatWasLeft() {
+        let bench = left()
+        bench.core.restoreDefaults()
+        XCTAssertNotEqual(bench.mode(0), 1)
+        bench.run(20)
+        XCTAssertNil(bench.journal.data)
+        XCTAssertTrue(bench.isLocked)
+    }
+
+    func testAFanIsNotCalledLeftWhileAFanToolRuns() {
+        let port = MockPort(), tool = running
+        port.externallySet(FanKeys.mode(0), 1)
+        let bench = Bench(port: port, blockingTool: { $0 == .fans ? tool : nil })
+        XCTAssertEqual(bench.status.notice, "Another program holds fan 1 in manual mode.")
+        XCTAssertNil(bench.apply(allFans(.system)))
+        bench.core.restoreDefaults()
+        XCTAssertTrue(port.writes.isEmpty)
+    }
+
     // MARK: Sleep
+
+    /// Nobody looks after a fan once the Mac sleeps or the helper has ended.
+    func testExitWaitsToSeeThatAHandBackLasts() {
+        final class Late: @unchecked Sendable { var pauses = 0 }
+        let port = MockPort(), late = Late(), journal = MemoryStore()
+        port.observedFirmware = false
+        let core = ControlCore(
+            inputs: MockInputs(), port: port, keys: KeyWhitelist(port: port, fans: [0, 1]), journalStore: journal, chargeStore: MemoryStore(),
+            fanCapability: .available, chargeCapability: .available,
+            pause: { _ in
+                late.pauses += 1
+                if late.pauses == 2 { port.externallySet(FanKeys.mode(0), 1) }
+            }
+        )
+        core.clientConnected(testClient, now: 0)
+        _ = core.applyFans(allFans(.constant(percent: 30)), from: testClient, now: 0)
+        core.prepareForExit()
+        XCTAssertEqual(port.value(FanKeys.mode(0)), 0)
+        XCTAssertNil(journal.data)
+        XCTAssertGreaterThanOrEqual(late.pauses, 2, "it did wait")
+        XCTAssertLessThan(late.pauses, 10, "a few seconds, not until the limit")
+    }
 
     func testWakingUpForgetsTheHeatFromBefore() {
         let bench = Bench()
